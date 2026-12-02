@@ -1,0 +1,10 @@
+data/*
+!data/FEMA_NFHL.zip
+
+!data/FEMA_NFHL_RAW/
+data/FEMA_NFHL_RAW/*
+!data/FEMA_NFHL_RAW/.gitkeep
+
+!data/FEMA_NFHL_CLEAN/
+data/FEMA_NFHL_CLEAN/*
+!data/FEMA_NFHL_CLEAN/.gitkeep
