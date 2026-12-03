@@ -40,3 +40,66 @@ Nulls: 1,274 cells have no label because FEMA never mapped them. 3,857 have no c
 Left out of the grid: roads and water areas cover only part of the county, so distances to them would mislead. Both are still in tables/.
 
 ---
+
+## Integrated Training Dataset
+
+**Location:** `data/processed/training_data/`
+
+**Format:** Apache Parquet (Snappy compressed)
+
+- **Observations:** 81,801
+- **Columns:** 20
+- **Geographic coverage:** Nine Houston-area counties
+- **Date range:** January 30, 2000 – December 17, 2024
+- **Granularity:** One observation per county per day
+- **Positive labels:** 4,589 (5.61%)
+- **Negative labels:** 77,212 (94.39%)
+
+The dataset was constructed using Apache Spark by integrating historical flood events, daily weather observations, annual land-cover classifications, impervious surface measurements, and elevation statistics.
+
+### Data Dictionary
+
+| Column | Type | Description |
+|---|---|---|
+| county_fips | Integer | Five-digit county identifier |
+| date | Date | Observation date |
+| precipitation_mm | Double | Average daily county precipitation (mm) |
+| mean_temperature_c | Double | Average daily county temperature (°C) |
+| flood_today | Integer | Whether flooding was reported on the observation date |
+| developed_pct | Double | Percentage of developed land |
+| forest_pct | Double | Percentage of forest coverage |
+| wetland_pct | Double | Percentage of wetland coverage |
+| agriculture_pct | Double | Percentage of agricultural land |
+| water_pct | Double | Percentage of water coverage |
+| impervious_pct | Double | Mean impervious surface percentage |
+| elevation_mean_m | Double | Mean elevation (m) |
+| elevation_std_m | Double | Standard deviation of elevation |
+| elevation_min_m | Double | Minimum elevation (m) |
+| elevation_max_m | Double | Maximum elevation (m) |
+| precip_3d | Double | Cumulative precipitation over 3 days |
+| precip_7d | Double | Cumulative precipitation over 7 days |
+| precip_14d | Double | Cumulative precipitation over 14 days |
+| precip_30d | Double | Cumulative precipitation over 30 days |
+| label | Integer | Whether flooding is reported within the following 14 days |
+
+### Modeling Considerations
+
+- The target variable is `label`, not `flood_today`.
+- Rolling precipitation features include the current observation date.
+- Land-cover and impervious surface features are derived from the previous calendar year.
+- Elevation features are static for each county.
+- Incomplete historical and future observation windows have been removed.
+- Chronological training, validation, and testing splits should be used instead of random splitting, with a 14-day separation at split boundaries to prevent target-window leakage.
+- Class imbalance should be addressed during model training.
+- Negative labels represent the absence of a reported flood event, not necessarily the absence of flooding.
+- DEM coverage requires final spatial validation.
+
+### Loading the Dataset in PySpark
+
+```python
+df = spark.read.parquet("data/processed/training_data")
+df.printSchema()
+df.show(5)
+```
+
+The processed dataset is ready for model development without downloading or preprocessing the original raw datasets.
