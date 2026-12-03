@@ -1,0 +1,3 @@
+[server]
+# Lets the browser load viz/static/*.png at /app/static/... (the FEMA images)
+enableStaticServing = true

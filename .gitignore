@@ -8,3 +8,15 @@ data/FEMA_NFHL_RAW/*
 !data/FEMA_NFHL_CLEAN/
 data/FEMA_NFHL_CLEAN/*
 !data/FEMA_NFHL_CLEAN/.gitkeep
+# Cleaned FEMA output is committed, except the two large shape tables
+# (72 MB and 37 MB); rebuild those with FEMA_NFHL_Cleaner.py if needed.
+!data/FEMA_NFHL_CLEAN/flood_grid.parquet
+!data/FEMA_NFHL_CLEAN/tables/
+data/FEMA_NFHL_CLEAN/tables/s_fld_haz_ar.parquet
+data/FEMA_NFHL_CLEAN/tables/s_fld_haz_ln.parquet
+
+# Visualizer: local environment and generated layers (rebuild with the viz/ scripts)
+.venv/
+__pycache__/
+viz/data/
+viz/static/

@@ -1,0 +1,12 @@
+streamlit>=1.37
+streamlit-folium>=0.22
+folium>=0.17
+geopandas>=1.0
+pyogrio
+pyproj
+shapely>=2.0
+pandas
+pyarrow
+numpy
+pillow
+requests
