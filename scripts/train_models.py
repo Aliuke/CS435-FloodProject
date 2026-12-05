@@ -1,6 +1,6 @@
 """Train comparison models for the Random Forest: Logistic Regression and XGBoost (PySpark).
 
-    python scripts/train_models.py [--seed 42]
+    python scripts/train_models.py [--seed 42] [--spark-logs]
 
 Same methodology as scripts/train_random_forest.py, so the three models compare fairly:
   * the same 21 features: the 16 base columns of data/processed/training_data (no county_fips,
@@ -25,6 +25,7 @@ Outputs:
 """
 import argparse
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
@@ -48,9 +49,34 @@ XGB_PREDICTIONS = RESULTS / "xgboost_predictions.parquet"
 
 parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 parser.add_argument("--seed", type=int, default=42)
+parser.add_argument("--spark-logs", action="store_true",
+                    help="show the Spark JVM's and workers' stderr (hidden by default)")
 args = parser.parse_args()
 
-spark = SparkSession.builder.appName("FloodModelTraining").getOrCreate()
+
+def start_spark():
+    """Start Spark with the JVM's stderr (and so its Python workers') sent to /dev/null.
+
+    XGBoost's native code prints "Task 0 got rank 0" on every fit, regardless of its
+    verbosity settings. The JVM inherits stderr when it starts, so pointing fd 2 at
+    /dev/null only while the session is created silences the JVM and workers, while this
+    script's own output and errors still show. Spark failures still reach Python as
+    exceptions. Has no effect under spark-submit, where the JVM already exists.
+    """
+    builder = SparkSession.builder.appName("FloodModelTraining")
+    if args.spark_logs:
+        return builder.getOrCreate()
+    saved, null = os.dup(2), os.open(os.devnull, os.O_WRONLY)
+    os.dup2(null, 2)
+    try:
+        return builder.getOrCreate()
+    finally:
+        os.dup2(saved, 2)
+        os.close(null)
+        os.close(saved)
+
+
+spark = start_spark()
 spark.sparkContext.setLogLevel("ERROR")
 
 # Chronological with 14-day gaps at the boundaries: train 2000-2017, validation 2018-2020,
