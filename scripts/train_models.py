@@ -20,6 +20,7 @@ Outputs:
     viz/data/predictions.parquet   test-set predictions: county_fips, date, flood_prob, model
 """
 import argparse
+import logging
 import sys
 from pathlib import Path
 
@@ -125,14 +126,17 @@ try:
 
     xgb_name = "XGBoost"
     xgb_kwargs = dict(features_col="features", label_col=LABEL, num_workers=1,
-                      random_state=args.seed)
+                      random_state=args.seed,
+                      verbose=False, verbosity=0)  # no per-round log lines
+    logging.getLogger("XGBoost-PySpark").setLevel(logging.WARNING)
     if args.class_weights:
         xgb_kwargs["scale_pos_weight"] = POS_WEIGHT
     xgb = SparkXGBClassifier(**xgb_kwargs)
+    # Shallow, short ensembles: on validation, deeper/longer ones (depth 5-7, 400 trees) overfit.
     xgb_grid = (ParamGridBuilder()
-                .addGrid(xgb.max_depth, [3, 5, 7])
+                .addGrid(xgb.max_depth, [1, 2, 3])
                 .addGrid(xgb.learning_rate, [0.05, 0.1])
-                .addGrid(xgb.n_estimators, [200, 400])
+                .addGrid(xgb.n_estimators, [50, 100, 200])
                 .build())
 except Exception as e:  # noqa: BLE001
     print(f"xgboost unavailable ({type(e).__name__}: {str(e).strip().splitlines()[0]}); "
@@ -142,9 +146,9 @@ except Exception as e:  # noqa: BLE001
     if args.class_weights:
         xgb.setWeightCol(WEIGHT_COL)
     xgb_grid = (ParamGridBuilder()
-                .addGrid(xgb.maxDepth, [3, 5])
+                .addGrid(xgb.maxDepth, [1, 2, 3])
                 .addGrid(xgb.stepSize, [0.05, 0.1])
-                .addGrid(xgb.maxIter, [100, 200])
+                .addGrid(xgb.maxIter, [50, 100, 200])
                 .build())
 xgb_pipeline = Pipeline(stages=[assembler, xgb])
 
