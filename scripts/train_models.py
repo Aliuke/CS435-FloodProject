@@ -71,7 +71,10 @@ test_df  = spark.read.parquet(str(SPLITS / "test"))
 # --------------------------------------------------------------------------------------
 LABEL = "label"
 ID_COLS = ["county_fips", "date"]
-FEATURES = [c for c in df.columns if c not in ID_COLS + [LABEL]]  # includes flood_today
+# Team-wide feature set (same 16 as the Random Forest): flood_today is excluded.
+EXCLUDED = ["flood_today"]
+FEATURES = [c for c in df.columns if c not in ID_COLS + [LABEL] + EXCLUDED]
+assert len(FEATURES) == 16, f"expected 16 features, got {len(FEATURES)}: {FEATURES}"
 PRECIP_COLS = ["precipitation_mm", "precip_3d", "precip_7d", "precip_14d", "precip_30d"]
 assert set(PRECIP_COLS) <= set(FEATURES), "precipitation columns missing from training data"
 
