@@ -2,7 +2,7 @@
 
     streamlit run viz/app.py
 
-Run viz/prepare_layers.py, viz/make_placeholder.py and viz/build_mosaic.py first.
+Run viz/prepare_layers.py, viz/load_predictions.py and viz/build_mosaic.py first.
 """
 import datetime as dt
 import json
@@ -24,13 +24,20 @@ from common import (COUNTIES_GEOJSON, FEMA_LEGEND, FLOOD_GRID, GRID_CELL_M, GRID
 
 st.set_page_config(page_title="Houston flood risk", layout="wide")
 
-# Sequential purple ramp (ColorBrewer Purples) for flood_prob, light (low) to dark
+# Sequential purple ramp (ColorBrewer Purples) for flood_score, light (low) to dark
 # (high). Purple because FEMA's own map uses aqua, orange, gray and brown, and a blue
-# ramp blended into its aqua. Fixed bins so a color means the same on every date.
-PROB_BINS = [0.0, 0.02, 0.05, 0.10, 0.20, 0.35, 0.50]
-PROB_COLORS = ["#f2f0f7", "#dadaeb", "#bcbddc", "#9e9ac8", "#807dba", "#6a51a3", "#4a1486"]
-LABEL_COLORS = {0: "#efefef", 1: "#6a51a3"}
+# ramp blended into its aqua. Fixed bins so a color means the same on every date; the
+# model's threshold is a bin edge, so the two darkest colors are the flood calls.
+SCORE_COLORS = ["#f2f0f7", "#dadaeb", "#bcbddc", "#9e9ac8", "#807dba", "#6a51a3", "#4a1486"]
+FLOOD_COLORS = {0: "#efefef", 1: "#6a51a3"}  # model call and actual label alike
 NO_DATA = "#ffffff"
+MODES = ["Flood score", "Model call", "Actual"]
+DEFAULT_DAY = dt.date(2024, 4, 20)  # late-April 2024 floods, in the test period
+
+
+def score_edges(threshold):
+    """Lower edge of each color bin."""
+    return [0.0, 0.2, 0.3, 0.4, 0.5, threshold, 0.75]
 
 
 # --------------------------------------------------------------------------- data
@@ -42,19 +49,17 @@ def load_counties():
 
 @st.cache_data
 def load_daily():
-    """Actual labels and rainfall, joined with predictions when they exist."""
+    """Actual labels and rainfall for every day, joined with predictions where they exist."""
     actual = pd.read_parquet(TRAINING_DATA, columns=["county_fips", "date", "label", "precip_7d"])
     actual["county_fips"] = actual["county_fips"].astype(int)
     actual["date"] = pd.to_datetime(actual["date"]).dt.date
+    cols = ["flood_score", "prediction", "threshold", "model"]
     if not PREDICTIONS.exists():
-        actual["flood_prob"], actual["model"] = float("nan"), None
-        return actual
+        return actual.assign(**{c: None for c in cols})
     pred = pd.read_parquet(PREDICTIONS)
     pred["county_fips"] = pred["county_fips"].astype(int)
     pred["date"] = pd.to_datetime(pred["date"]).dt.date
-    if "model" not in pred:
-        pred["model"] = "model"
-    return actual.merge(pred[["county_fips", "date", "flood_prob", "model"]],
+    return actual.merge(pred[["county_fips", "date", *cols]],
                         on=["county_fips", "date"], how="outer")
 
 
@@ -168,13 +173,17 @@ class ZoomBehavior(MacroElement):
         self.fade_zoom = fade_zoom
 
 
-def prob_color(p):
-    if pd.isna(p):
+def score_color(score, edges):
+    if score is None or pd.isna(score):
         return NO_DATA
-    for edge, color in zip(reversed(PROB_BINS), reversed(PROB_COLORS)):
-        if p >= edge:
+    for edge, color in zip(reversed(edges), reversed(SCORE_COLORS)):
+        if score >= edge:
             return color
-    return PROB_COLORS[0]
+    return SCORE_COLORS[0]
+
+
+def flag_color(value):
+    return NO_DATA if value is None or pd.isna(value) else FLOOD_COLORS[int(value)]
 
 
 def static_overlay(png, bounds, **kwargs):
@@ -220,10 +229,12 @@ def base_map():
     return m
 
 
-def county_layer(day_rows, mode):
+def county_layer(day_rows, mode, edges):
     counties = load_counties().merge(day_rows, on="county_fips", how="left")
-    counties["prob_text"] = counties["flood_prob"].map(
-        lambda p: "no prediction" if pd.isna(p) else f"{p:.1%}")
+    counties["score_text"] = counties["flood_score"].map(
+        lambda p: "no prediction" if pd.isna(p) else f"{p:.2f}")
+    counties["call_text"] = counties["prediction"].map(
+        lambda v: "no prediction" if pd.isna(v) else ("flood" if v == 1 else "no flood"))
     counties["label_text"] = counties["label"].map(
         lambda v: "no data" if pd.isna(v) else ("yes" if v == 1 else "no"))
     counties["rain_text"] = counties["precip_7d"].map(
@@ -231,23 +242,24 @@ def county_layer(day_rows, mode):
 
     def style(feature):
         p = feature["properties"]
-        if mode == "Predicted":
-            fill = prob_color(p.get("flood_prob"))
+        if mode == "Flood score":
+            fill = score_color(p.get("flood_score"), edges)
+        elif mode == "Model call":
+            fill = flag_color(p.get("prediction"))
         else:
-            v = p.get("label")
-            fill = NO_DATA if v is None or pd.isna(v) else LABEL_COLORS[int(v)]
+            fill = flag_color(p.get("label"))
         return {"fillColor": fill, "fillOpacity": 0.6, "color": "#4d4d4d", "weight": 1.5}
 
     fg = folium.FeatureGroup(name="Counties")
     folium.GeoJson(
-        counties[["county_fips", "county_name", "flood_prob", "label", "prob_text",
-                  "label_text", "rain_text", "geometry"]].to_json(),
+        counties[["county_fips", "county_name", "flood_score", "prediction", "label",
+                  "score_text", "call_text", "label_text", "rain_text", "geometry"]].to_json(),
         style_function=style,
         highlight_function=lambda f: {"weight": 3, "color": "#191919"},
         tooltip=folium.GeoJsonTooltip(
-            fields=["county_name", "prob_text", "label_text", "rain_text"],
-            aliases=["County", "Predicted chance (14 days)", "Flood reported (14 days)",
-                     "7-day rainfall"]),
+            fields=["county_name", "score_text", "call_text", "label_text", "rain_text"],
+            aliases=["County", "Flood score", "Model call (next 14 days)",
+                     "Flood reported (next 14 days)", "7-day rainfall"]),
     ).add_to(fg)
     return fg
 
@@ -260,15 +272,20 @@ def swatch(color, label, border="#b3b3b3"):
             f'border-radius:3px;display:inline-block"></span><span>{label}</span></div>')
 
 
-def legend_html(mode):
-    if mode == "Predicted":
-        edges = PROB_BINS + [1.0]
-        rows = [swatch(c, f"{edges[i]:.0%} to {edges[i + 1]:.0%}")
-                for i, c in enumerate(PROB_COLORS)]
-        title = "Predicted chance of a reported flood in the next 14 days"
+def legend_html(mode, edges, threshold):
+    if mode == "Flood score":
+        bounds = edges + [1.0]
+        rows = [swatch(c, f"{bounds[i]:.2f} to {bounds[i + 1]:.2f}"
+                       + (" (flood call)" if bounds[i] >= threshold else ""))
+                for i, c in enumerate(SCORE_COLORS)]
+        title = "Model's flood score for the next 14 days"
+    elif mode == "Model call":
+        rows = [swatch(FLOOD_COLORS[1], f"Flood (score {threshold:.2f} or higher)"),
+                swatch(FLOOD_COLORS[0], "No flood")]
+        title = "Model's call for the next 14 days"
     else:
-        rows = [swatch(LABEL_COLORS[1], "Flood reported in the next 14 days"),
-                swatch(LABEL_COLORS[0], "No flood reported")]
+        rows = [swatch(FLOOD_COLORS[1], "Flood reported in the next 14 days"),
+                swatch(FLOOD_COLORS[0], "No flood reported")]
         title = "Actual label"
     return f"<b>{title}</b>" + "".join(rows) + swatch(NO_DATA, "No data")
 
@@ -288,21 +305,33 @@ if missing:
 daily = load_daily()
 dates = sorted(daily["date"].dropna().unique())
 first, last = dates[0], dates[-1]
+predicted = daily.dropna(subset=["flood_score"])
+if len(predicted):
+    pred_first, pred_last = predicted["date"].min(), predicted["date"].max()
+    threshold = float(predicted["threshold"].iloc[0])
+else:
+    pred_first = pred_last = None
+    threshold = 0.5
+edges = score_edges(threshold)
 
 with st.sidebar:
     st.header("Houston flood risk")
-    default = dt.date(2017, 8, 20)  # a week before Hurricane Harvey's peak rainfall
-    day = st.date_input("Date", value=default if first <= default <= last else last,
-                        min_value=first, max_value=last)
-    mode = st.radio("Color counties by", ["Predicted", "Actual"], horizontal=True,
-                    help="Actual is the training label: whether a flood was reported "
-                         "within the following 14 days.")
-    models = daily["model"].dropna().unique()
-    if len(models):
-        st.caption(f"Predictions: {', '.join(models)}")
+    if pred_first and pred_first <= DEFAULT_DAY <= pred_last:
+        default = DEFAULT_DAY
     else:
-        st.warning("No predictions yet. Run `python viz/make_placeholder.py`.")
-    st.markdown(legend_html(mode), unsafe_allow_html=True)
+        default = pred_last or last
+    day = st.date_input("Date", value=default, min_value=first, max_value=last)
+    mode = st.radio("Color counties by", MODES,
+                    help="Flood score: the model's raw score. Model call: flood when the "
+                         f"score is {threshold:.2f} or higher. Actual: the training label, "
+                         "whether a flood was reported within the following 14 days.")
+    if pred_first:
+        st.caption(f"Predictions: {', '.join(predicted['model'].unique())}, "
+                   f"{pred_first:%b %d, %Y} to {pred_last:%b %d, %Y}. "
+                   "Scores rank days by risk; they are not calibrated chances.")
+    else:
+        st.warning("No predictions found. Run `python viz/load_predictions.py`.")
+    st.markdown(legend_html(mode, edges, threshold), unsafe_allow_html=True)
 
     st.markdown("<br><b>Harris 100 m grid</b>", unsafe_allow_html=True)
     st.markdown(swatch(rgba_css(GRID_COLORS[2]), "High (1% annual chance, SFHA)")
@@ -325,7 +354,11 @@ with st.sidebar:
 day_rows = daily[daily["date"] == day]
 
 st.subheader(day.strftime("%B %d, %Y"))
-result = st_folium(base_map(), feature_group_to_add=county_layer(day_rows, mode),
+if pred_first and not pred_first <= day <= pred_last and mode != "Actual":
+    st.info(f"The model only has predictions from {pred_first:%b %d, %Y} to "
+            f"{pred_last:%b %d, %Y} (its test period). Switch to Actual to see labels "
+            "for this date.")
+result = st_folium(base_map(), feature_group_to_add=county_layer(day_rows, mode, edges),
                    key="map", height=620, use_container_width=True,
                    returned_objects=["last_clicked"])
 
@@ -346,7 +379,7 @@ left, right = st.columns([3, 2])
 
 with left:
     name = county_name or counties.loc[counties.county_fips == fips, "county_name"].iloc[0]
-    st.markdown(f"**{name} County**: predicted chance vs. actual label, 60 days either side")
+    st.markdown(f"**{name} County**: flood score vs. actual label, 60 days either side")
     window = daily[(daily.county_fips == fips)
                    & (daily.date >= day - dt.timedelta(days=60))
                    & (daily.date <= day + dt.timedelta(days=60))].copy()
@@ -361,17 +394,21 @@ with left:
             tooltip=[alt.Tooltip("date:T"), alt.Tooltip("label:Q", title="Actual label")]
         ).transform_calculate(one="1")
         line = base.mark_line(color="#6a51a3", strokeWidth=2).encode(
-            y=alt.Y("flood_prob:Q", title="Predicted chance", axis=alt.Axis(format="%"),
-                    scale=alt.Scale(domain=[0, 1])),
-            tooltip=[alt.Tooltip("date:T"), alt.Tooltip("flood_prob:Q", format=".1%",
-                                                        title="Predicted chance"),
+            y=alt.Y("flood_score:Q", title="Flood score", scale=alt.Scale(domain=[0, 1])),
+            tooltip=[alt.Tooltip("date:T"),
+                     alt.Tooltip("flood_score:Q", format=".2f", title="Flood score"),
+                     alt.Tooltip("prediction:Q", format="d", title="Model call"),
                      alt.Tooltip("precip_7d:Q", format=".0f", title="7-day rain (mm)")])
+        cutoff = alt.Chart(pd.DataFrame({"y": [threshold]})).mark_rule(
+            color="#807dba", strokeDash=[2, 2]).encode(y="y:Q")
         rule = alt.Chart(pd.DataFrame({"date": [pd.Timestamp(day)]})).mark_rule(
             color="#4d4d4d", strokeDash=[4, 3]).encode(x="date:T")
-        st.altair_chart((flooded + line + rule).properties(height=220),
+        st.altair_chart((flooded + cutoff + line + rule).properties(height=220),
                         use_container_width=True)
-        st.caption("Line: predicted chance. Light bars: days whose actual label is 1 "
-                   "(flood reported within 14 days). Dashed line: selected date.")
+        st.caption(f"Line: flood score. Dotted line: the model's threshold ({threshold:.2f}); "
+                   "above it the model calls a flood. Light bars: days whose actual label is 1 "
+                   "(flood reported within 14 days). Dashed line: selected date. "
+                   "No line outside the model's test period.")
 
 with right:
     if not click:
@@ -398,12 +435,13 @@ with right:
 st.markdown("**All counties on this date**")
 table = counties[["county_fips", "county_name"]].merge(day_rows, on="county_fips", how="left")
 st.dataframe(
-    table[["county_name", "flood_prob", "label", "precip_7d"]].sort_values(
-        "flood_prob", ascending=False),
+    table[["county_name", "flood_score", "prediction", "label", "precip_7d"]].sort_values(
+        "flood_score", ascending=False),
     hide_index=True, use_container_width=True,
     column_config={
         "county_name": "County",
-        "flood_prob": st.column_config.NumberColumn("Predicted chance", format="%.3f"),
+        "flood_score": st.column_config.NumberColumn("Flood score", format="%.2f"),
+        "prediction": st.column_config.NumberColumn("Model call", format="%d"),
         "label": st.column_config.NumberColumn("Actual label", format="%d"),
         "precip_7d": st.column_config.NumberColumn("7-day rain (mm)", format="%.0f"),
     })
