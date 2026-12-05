@@ -1,27 +1,30 @@
-"""Train and compare flood-risk models: Logistic Regression and XGBoost (PySpark).
+"""Train comparison models for the Random Forest: Logistic Regression and XGBoost (PySpark).
 
-    python scripts/train_models.py [--class-weights] [--bootstrap-iters 1000] [--seed 42]
+    python scripts/train_models.py [--seed 42]
 
-Both models use the same features from data/processed/training_data and predict `label`
-(a reported flood within the next 14 days). For each model:
+Same methodology as scripts/train_random_forest.py, so the three models compare fairly:
+  * the same 21 features: the 16 base columns of data/processed/training_data (no county_fips,
+    date, flood_today or label), plus season_sin/season_cos and precip_std_7d/14d/30d built
+    from data/processed/prism_weather.csv exactly as the RF builds them;
+  * a class weight of 12.5 on flood rows;
+  * the chronological splits in data/processed/splits/ (the same date boundaries the RF uses).
 
-  1. Tune hyperparameters: fit on train_df, pick the setting with the best PR-AUC on val_df.
-  2. Tune the decision threshold on val_df (max F1 for the flood class).
-  3. Evaluate once on test_df: PR-AUC, ROC-AUC, Brier score, Brier Skill Score (vs. the
-     training-set base rate), log loss, and precision/recall/F1 for the flood class.
-     PR-AUC and Brier get 95% block-bootstrap CIs, resampling calendar months of test_df.
+Each model picks its own hyperparameters: a grid search, fitting on train and keeping the
+setting with the best validation PR-AUC. The decision threshold is then tuned for flood-class F1
+on validation, and the model is evaluated once on test.
 
-Class imbalance is handled by threshold tuning; class weights are off unless --class-weights.
-The Random Forest baseline lives in a separate script (teammate).
+Because of the class weight, scores run well above the real flood rate. They rank days; they
+are not calibrated probabilities.
 
 Outputs:
-    results/model_comparison.csv   one row per model
-    results/calibration.png        reliability diagram, both models
-    viz/data/predictions.parquet   test-set predictions: county_fips, date, flood_prob, model
+    results/model_comparison.csv         one row per model, with the metrics the RF reports
+                                         (val PR-AUC, threshold, val F1, test ROC-AUC/PR-AUC,
+                                         test confusion matrix and flood-class precision/recall/F1)
+    results/xgboost_predictions.parquet  XGBoost test predictions in the visualizer's format:
+                                         county_fips, date, flood_score, prediction, threshold, model
 """
 import argparse
 import logging
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -34,79 +37,88 @@ from pyspark.ml.functions import vector_to_array
 from pyspark.ml.tuning import ParamGridBuilder
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
+from pyspark.sql.window import Window
 
 ROOT = Path(__file__).resolve().parent.parent
-TRAINING_DATA = ROOT / "data" / "processed" / "training_data"
+PROCESSED = ROOT / "data" / "processed"
+SPLITS = PROCESSED / "splits"
+WEATHER_CSV = PROCESSED / "prism_weather.csv"
 RESULTS = ROOT / "results"
-PREDICTIONS = ROOT / "viz" / "data" / "predictions.parquet"
+XGB_PREDICTIONS = RESULTS / "xgboost_predictions.parquet"
 
 parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-parser.add_argument("--class-weights", action="store_true",
-                    help="weight the flood class by the train-set imbalance (default: off)")
-parser.add_argument("--bootstrap-iters", type=int, default=1000)
 parser.add_argument("--seed", type=int, default=42)
 args = parser.parse_args()
 
 spark = SparkSession.builder.appName("FloodModelTraining").getOrCreate()
 spark.sparkContext.setLogLevel("ERROR")
 
-df = spark.read.parquet(str(TRAINING_DATA))
-
-# ===== TRAIN/VAL/TEST SPLITS (teammate, merged in PR #2) =====
 # Chronological with 14-day gaps at the boundaries: train 2000-2017, validation 2018-2020,
-# test 2021-2024.
-SPLITS = ROOT / "data" / "processed" / "splits"
-missing = [s for s in ("train", "validation", "test") if not (SPLITS / s).is_dir()]
-if missing:
-    spark.stop()
-    sys.exit(f"ERROR: train/val/test splits are missing: {', '.join(missing)} not found in "
-             f"{SPLITS}. Pull main to get the teammate's splits.")
-
+# test 2021-2024 (teammate's splits, PR #2).
 train_df = spark.read.parquet(str(SPLITS / "train"))
-val_df   = spark.read.parquet(str(SPLITS / "validation"))
-test_df  = spark.read.parquet(str(SPLITS / "test"))
-# ==============================================================
+val_df = spark.read.parquet(str(SPLITS / "validation"))
+test_df = spark.read.parquet(str(SPLITS / "test"))
 
 # --------------------------------------------------------------------------------------
-# Features
+# Features: same 21 as scripts/train_random_forest.py
 # --------------------------------------------------------------------------------------
 LABEL = "label"
 ID_COLS = ["county_fips", "date"]
-# Team-wide feature set (same 16 as the Random Forest): flood_today is excluded.
-EXCLUDED = ["flood_today"]
-FEATURES = [c for c in df.columns if c not in ID_COLS + [LABEL] + EXCLUDED]
-assert len(FEATURES) == 16, f"expected 16 features, got {len(FEATURES)}: {FEATURES}"
-PRECIP_COLS = ["precipitation_mm", "precip_3d", "precip_7d", "precip_14d", "precip_30d"]
-assert set(PRECIP_COLS) <= set(FEATURES), "precipitation columns missing from training data"
+BASE_FEATURES = [c for c in train_df.columns if c not in ID_COLS + ["flood_today", LABEL]]
+EXTRA_FEATURES = ["season_sin", "season_cos", "precip_std_7d", "precip_std_14d", "precip_std_30d"]
+FEATURES = BASE_FEATURES + EXTRA_FEATURES
+assert len(FEATURES) == 21, f"expected 21 features, got {len(FEATURES)}: {FEATURES}"
 
-
-def prepare(split):
-    return split.withColumn(LABEL, F.col(LABEL).cast("double")).cache()
-
-
-train_df, val_df, test_df = prepare(train_df), prepare(val_df), prepare(test_df)
-
-n_train = train_df.count()
-n_pos = train_df.filter(F.col(LABEL) == 1).count()
-BASE_RATE = n_pos / n_train
-print(f"train {n_train:,} rows (base rate {BASE_RATE:.4f}), val {val_df.count():,}, "
-      f"test {test_df.count():,}; {len(FEATURES)} features")
-
-POS_WEIGHT = (n_train - n_pos) / n_pos  # used only with --class-weights
+CLASS_WEIGHT = 12.5  # weight on flood rows, as in the RF
 WEIGHT_COL = "class_weight"
-if args.class_weights:
-    train_df = train_df.withColumn(
-        WEIGHT_COL, F.when(F.col(LABEL) == 1, F.lit(POS_WEIGHT)).otherwise(F.lit(1.0))).cache()
+
+
+def add_seasonality(dataset):
+    angle = F.dayofyear("date") * (2 * 3.14159265 / 365.25)
+    return dataset.withColumn("season_sin", F.sin(angle)).withColumn("season_cos", F.cos(angle))
+
+
+weather = (spark.read.csv(str(WEATHER_CSV), header=True, inferSchema=True)
+           .withColumn("county_fips", F.col("county_fips").cast(train_df.schema["county_fips"].dataType))
+           .withColumn("date", F.to_date("date")))
+for days in [7, 14, 30]:
+    window = Window.partitionBy("county_fips").orderBy("date").rowsBetween(-(days - 1), 0)
+    weather = weather.withColumn(f"precip_std_{days}d",
+                                 F.stddev_pop("precipitation_mm").over(window))
+weather = weather.select("county_fips", "date", "precip_std_7d", "precip_std_14d", "precip_std_30d")
+
+
+def prepare(split, name, expected_rows):
+    out = (add_seasonality(split)
+           .join(weather, ID_COLS, "left")
+           .withColumn(LABEL, F.col(LABEL).cast("double"))
+           .withColumn(WEIGHT_COL, F.when(F.col(LABEL) == 1, F.lit(CLASS_WEIGHT))
+                       .otherwise(F.lit(1.0)))
+           .cache())
+    rows = out.count()
+    missing = out.filter(" OR ".join(f"{c} IS NULL" for c in EXTRA_FEATURES)).count()
+    assert rows == expected_rows, f"{name}: {rows} rows, expected {expected_rows}"
+    assert missing == 0, f"{name}: {missing} rows missing rainfall features"
+    return out
+
+
+train_df = prepare(train_df, "train", 58788)
+val_df = prepare(val_df, "validation", 9738)
+test_df = prepare(test_df, "test", 13023)
+print(f"train {train_df.count():,}, validation {val_df.count():,}, test {test_df.count():,} rows; "
+      f"{len(FEATURES)} features; flood class weight {CLASS_WEIGHT}")
 
 # --------------------------------------------------------------------------------------
 # Models
 # --------------------------------------------------------------------------------------
-# Logistic Regression: log1p on precipitation, standardize, elastic net.
-LR_FEATURES = [c for c in FEATURES if c not in PRECIP_COLS] + [f"log1p_{c}" for c in PRECIP_COLS]
-log_exprs = ", ".join(f"log1p({c}) AS log1p_{c}" for c in PRECIP_COLS)
-lr = LogisticRegression(featuresCol="scaled", labelCol=LABEL, maxIter=200)
-if args.class_weights:
-    lr.setWeightCol(WEIGHT_COL)
+# Logistic Regression: log1p on the (non-negative, right-skewed) precipitation columns,
+# standardize, elastic net.
+LOG_COLS = ["precipitation_mm", "precip_3d", "precip_7d", "precip_14d", "precip_30d",
+            "precip_std_7d", "precip_std_14d", "precip_std_30d"]
+assert set(LOG_COLS) <= set(FEATURES), "precipitation columns missing"
+LR_FEATURES = [c for c in FEATURES if c not in LOG_COLS] + [f"log1p_{c}" for c in LOG_COLS]
+log_exprs = ", ".join(f"log1p({c}) AS log1p_{c}" for c in LOG_COLS)
+lr = LogisticRegression(featuresCol="scaled", labelCol=LABEL, weightCol=WEIGHT_COL, maxIter=200)
 lr_pipeline = Pipeline(stages=[
     SQLTransformer(statement=f"SELECT *, {log_exprs} FROM __THIS__"),
     VectorAssembler(inputCols=LR_FEATURES, outputCol="features"),
@@ -125,14 +137,10 @@ try:
     from xgboost.spark import SparkXGBClassifier
 
     xgb_name = "XGBoost"
-    xgb_kwargs = dict(features_col="features", label_col=LABEL, num_workers=1,
-                      random_state=args.seed,
-                      verbose=False, verbosity=0)  # no per-round log lines
+    xgb = SparkXGBClassifier(features_col="features", label_col=LABEL, num_workers=1,
+                             scale_pos_weight=CLASS_WEIGHT, random_state=args.seed,
+                             verbose=False, verbosity=0)  # no per-round log lines
     logging.getLogger("XGBoost-PySpark").setLevel(logging.WARNING)
-    if args.class_weights:
-        xgb_kwargs["scale_pos_weight"] = POS_WEIGHT
-    xgb = SparkXGBClassifier(**xgb_kwargs)
-    # Shallow, short ensembles: on validation, deeper/longer ones (depth 5-7, 400 trees) overfit.
     xgb_grid = (ParamGridBuilder()
                 .addGrid(xgb.max_depth, [1, 2, 3])
                 .addGrid(xgb.learning_rate, [0.05, 0.1])
@@ -142,9 +150,8 @@ except Exception as e:  # noqa: BLE001
     print(f"xgboost unavailable ({type(e).__name__}: {str(e).strip().splitlines()[0]}); "
           "falling back to Spark GBTClassifier")
     xgb_name = "GBT (xgboost unavailable)"
-    xgb = GBTClassifier(featuresCol="features", labelCol=LABEL, seed=args.seed)
-    if args.class_weights:
-        xgb.setWeightCol(WEIGHT_COL)
+    xgb = GBTClassifier(featuresCol="features", labelCol=LABEL, weightCol=WEIGHT_COL,
+                        seed=args.seed)
     xgb_grid = (ParamGridBuilder()
                 .addGrid(xgb.maxDepth, [1, 2, 3])
                 .addGrid(xgb.stepSize, [0.05, 0.1])
@@ -157,18 +164,17 @@ MODELS = [("Logistic Regression", lr_pipeline, lr_grid), (xgb_name, xgb_pipeline
 # --------------------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------------------
-# numBins=0: exact curves (no down-sampling), so pr_auc_np below reproduces Spark's value.
-pr_auc_eval = BinaryClassificationEvaluator(labelCol=LABEL, rawPredictionCol="flood_prob",
-                                            metricName="areaUnderPR", numBins=0)
-roc_auc_eval = BinaryClassificationEvaluator(labelCol=LABEL, rawPredictionCol="flood_prob",
-                                             metricName="areaUnderROC", numBins=0)
+pr_auc_eval = BinaryClassificationEvaluator(labelCol=LABEL, rawPredictionCol="flood_score",
+                                            metricName="areaUnderPR")
+roc_auc_eval = BinaryClassificationEvaluator(labelCol=LABEL, rawPredictionCol="flood_score",
+                                             metricName="areaUnderROC")
 
 
 def score(model, split):
-    """Model predictions with flood_prob = P(label = 1) as a plain double column."""
+    """Model predictions with flood_score = class-1 probability as a plain double column."""
     return (model.transform(split)
-            .withColumn("flood_prob", vector_to_array("probability")[1])
-            .select(*ID_COLS, LABEL, "flood_prob")
+            .withColumn("flood_score", vector_to_array("probability")[1])
+            .select(*ID_COLS, LABEL, "flood_score")
             .cache())
 
 
@@ -191,7 +197,7 @@ def tune(pipeline, grid):
 
 
 def best_threshold(y, p):
-    """Threshold on p that maximizes flood-class F1 (y, p are numpy arrays)."""
+    """Threshold on p that maximizes flood-class F1, and that F1 (y, p are numpy arrays)."""
     order = np.argsort(-p, kind="mergesort")
     y, p = y[order], p[order]
     tp = np.cumsum(y)
@@ -199,106 +205,70 @@ def best_threshold(y, p):
     last = np.r_[np.diff(p) != 0, True]  # last index of each tied score: predict 1 for p >= p_i
     tp, fp, thr = tp[last], fp[last], p[last]
     f1 = 2 * tp / (tp + fp + y.sum())
-    return float(thr[np.argmax(f1)])
+    best = int(np.argmax(f1))
+    return float(thr[best]), float(f1[best])
 
 
-def pr_auc_np(y, p):
-    """Area under the PR curve, computed the way Spark's areaUnderPR does it
-    (trapezoid over distinct thresholds, starting at recall 0 with the first precision)."""
-    n_pos = y.sum()
-    if n_pos == 0:
-        return np.nan
-    order = np.argsort(-p, kind="mergesort")
-    y, p = y[order], p[order]
-    last = np.r_[np.diff(p) != 0, True]
-    tp = np.cumsum(y)[last]
-    fp = np.cumsum(1 - y)[last]
-    recall = np.r_[0.0, tp / n_pos]
-    precision = tp / (tp + fp)
-    precision = np.r_[precision[0], precision]
-    return float(np.sum(np.diff(recall) * (precision[1:] + precision[:-1]) / 2))
-
-
-def block_bootstrap(y, p, blocks, iters, rng):
-    """95% CIs for PR-AUC and Brier, resampling whole calendar-month blocks."""
-    ids, inverse = np.unique(blocks, return_inverse=True)
-    rows_by_block = [np.flatnonzero(inverse == b) for b in range(len(ids))]
-    pr, brier = np.empty(iters), np.empty(iters)
-    for i in range(iters):
-        idx = np.concatenate([rows_by_block[b] for b in rng.integers(0, len(ids), len(ids))])
-        pr[i] = pr_auc_np(y[idx], p[idx])
-        brier[i] = np.mean((p[idx] - y[idx]) ** 2)
-    ci = lambda a: tuple(np.nanpercentile(a, [2.5, 97.5]))  # noqa: E731
-    return ci(pr), ci(brier)
-
-
-def evaluate(preds, threshold, rng):
-    eps = 1e-15
-    p = F.least(F.greatest(F.col("flood_prob"), F.lit(eps)), F.lit(1 - eps))
-    y = F.col(LABEL)
-    agg = preds.select(
-        F.count("*").alias("n"),
-        F.avg(y).alias("pos_rate"),
-        F.avg((F.col("flood_prob") - y) ** 2).alias("brier"),
-        F.avg((F.lit(BASE_RATE) - y) ** 2).alias("brier_ref"),
-        F.avg(-(y * F.log(p) + (1 - y) * F.log(1 - p))).alias("log_loss"),
-    ).first()
-
+def evaluate(preds, threshold):
+    """The RF's test metrics: ROC-AUC, PR-AUC and the confusion matrix at the threshold."""
     labelled = preds.withColumn(
-        "prediction", (F.col("flood_prob") >= threshold).cast("double"))
+        "prediction", (F.col("flood_score") >= threshold).cast("double")).cache()
+    print("test confusion matrix:")
+    labelled.groupBy(LABEL, "prediction").count().orderBy(LABEL, "prediction").show()
+    counts = {(r[LABEL], r["prediction"]): r["count"]
+              for r in labelled.groupBy(LABEL, "prediction").count().collect()}
     by_label = {m: MulticlassClassificationEvaluator(
         labelCol=LABEL, predictionCol="prediction", metricName=m, metricLabel=1.0
     ).evaluate(labelled) for m in ("precisionByLabel", "recallByLabel", "fMeasureByLabel")}
-
-    local = preds.select(LABEL, "flood_prob", F.date_format("date", "yyyy-MM").alias("month")) \
-                 .toPandas()
-    (pr_lo, pr_hi), (br_lo, br_hi) = block_bootstrap(
-        local[LABEL].to_numpy(), local["flood_prob"].to_numpy(),
-        local["month"].to_numpy(), args.bootstrap_iters, rng)
-
-    return {
-        "n_test": agg["n"],
-        "test_pos_rate": agg["pos_rate"],
-        "train_base_rate": BASE_RATE,
-        "pr_auc": pr_auc_eval.evaluate(preds),
-        "pr_auc_ci_low": pr_lo,
-        "pr_auc_ci_high": pr_hi,
-        "roc_auc": roc_auc_eval.evaluate(preds),
-        "brier": agg["brier"],
-        "brier_ci_low": br_lo,
-        "brier_ci_high": br_hi,
-        "brier_skill_score": 1 - agg["brier"] / agg["brier_ref"],
-        "log_loss": agg["log_loss"],
-        "threshold": threshold,
+    out = {
+        "test_roc_auc": roc_auc_eval.evaluate(preds),
+        "test_pr_auc": pr_auc_eval.evaluate(preds),
+        "tp": counts.get((1.0, 1.0), 0),
+        "fp": counts.get((0.0, 1.0), 0),
+        "fn": counts.get((1.0, 0.0), 0),
+        "tn": counts.get((0.0, 0.0), 0),
         "precision_flood": by_label["precisionByLabel"],
         "recall_flood": by_label["recallByLabel"],
         "f1_flood": by_label["fMeasureByLabel"],
     }
+    return out, labelled
 
 
 # --------------------------------------------------------------------------------------
 # Train, tune, evaluate
 # --------------------------------------------------------------------------------------
-rng = np.random.default_rng(args.seed)
-rows, test_preds = [], {}
+rows = []
 for name, pipeline, grid in MODELS:
-    print(f"\n=== {name}: tuning {len(grid)} settings on val ===")
+    print(f"\n=== {name}: tuning {len(grid)} settings on validation ===")
     val_pr, params, model = tune(pipeline, grid)
 
-    val_preds = score(model, val_df).select(LABEL, "flood_prob").toPandas()
-    threshold = best_threshold(val_preds[LABEL].to_numpy(), val_preds["flood_prob"].to_numpy())
-    print(f"best: {param_str(params)}  val PR-AUC {val_pr:.4f}, threshold {threshold:.4f}")
+    val_preds = score(model, val_df).select(LABEL, "flood_score").toPandas()
+    threshold, val_f1 = best_threshold(val_preds[LABEL].to_numpy(),
+                                       val_preds["flood_score"].to_numpy())
+    print(f"best: {param_str(params)}")
+    print(f"validation PR-AUC {val_pr:.4f}, best threshold {threshold:.4f}, best F1 {val_f1:.4f}")
 
     preds = score(model, test_df)  # the single evaluation on test
-    row = {"model": name, "best_params": param_str(params), "val_pr_auc": val_pr,
-           "class_weights": args.class_weights}
-    row.update(evaluate(preds, threshold, rng))
-    rows.append(row)
-    test_preds[name] = preds.select(*ID_COLS, LABEL, "flood_prob").toPandas()
+    metrics, labelled = evaluate(preds, threshold)
+    print(f"test ROC-AUC {metrics['test_roc_auc']:.4f}, test PR-AUC {metrics['test_pr_auc']:.4f}")
+    rows.append({"model": name, "best_params": param_str(params), "val_pr_auc": val_pr,
+                 "threshold": threshold, "val_f1": val_f1, **metrics})
+
+    if name == xgb_name:  # only XGBoost's predictions are kept
+        out = labelled.select(*ID_COLS, "flood_score", "prediction").toPandas()
+        out["county_fips"] = out["county_fips"].astype(int)
+        out["date"] = pd.to_datetime(out["date"]).dt.date
+        out["prediction"] = out["prediction"].astype(int)
+        out["threshold"] = threshold
+        out["model"] = f"{name}, test period"
+        RESULTS.mkdir(parents=True, exist_ok=True)
+        out.to_parquet(XGB_PREDICTIONS, index=False)
+        print(f"wrote {XGB_PREDICTIONS} ({len(out):,} rows)")
+    labelled.unpersist()
     preds.unpersist()
 
 # --------------------------------------------------------------------------------------
-# Outputs
+# Comparison table
 # --------------------------------------------------------------------------------------
 RESULTS.mkdir(parents=True, exist_ok=True)
 results = pd.DataFrame(rows)
@@ -307,42 +277,5 @@ with pd.option_context("display.max_columns", None, "display.width", 200,
                        "display.float_format", "{:.4f}".format):
     print("\n", results.drop(columns=["best_params"]).set_index("model").T)
 print(f"\nwrote {RESULTS / 'model_comparison.csv'}")
-
-# Reliability diagram: 10 quantile bins of predicted probability (equal-width bins would
-# leave most bins nearly empty with a 5-6% positive rate).
-import matplotlib  # noqa: E402
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-
-fig, (ax, hx) = plt.subplots(2, 1, figsize=(6.5, 8), sharex=True,
-                             gridspec_kw={"height_ratios": [3, 1]})
-ax.plot([0, 1], [0, 1], ls="--", color="grey", lw=1, label="Perfectly calibrated")
-for (name, pdf), color in zip(test_preds.items(), ["#2a6fdb", "#e07b1a"]):
-    bins = pd.qcut(pdf["flood_prob"].rank(method="first"), 10, labels=False)
-    cal = pdf.groupby(bins).agg(pred=("flood_prob", "mean"), obs=(LABEL, "mean"))
-    ax.plot(cal["pred"], cal["obs"], marker="o", color=color, label=name)
-    hx.hist(pdf["flood_prob"], bins=50, range=(0, 1), alpha=0.5, color=color, label=name)
-top = max(max(p["flood_prob"].max(), p[LABEL].mean()) for p in test_preds.values())
-lim = min(1.0, max(0.1, top * 1.05))
-ax.set(xlim=(0, lim), ylim=(0, lim), ylabel="Observed flood frequency",
-       title="Reliability diagram (test set, 10 quantile bins)")
-ax.legend(loc="upper left")
-ax.grid(alpha=0.3)
-hx.set(xlabel="Predicted flood probability", ylabel="Count", yscale="log")
-hx.legend()
-fig.tight_layout()
-fig.savefig(RESULTS / "calibration.png", dpi=150)
-print(f"wrote {RESULTS / 'calibration.png'}")
-
-# Test-set predictions for the visualizer, both models stacked (told apart by `model`).
-out = pd.concat([pdf.assign(model=name) for name, pdf in test_preds.items()], ignore_index=True)
-out = out[["county_fips", "date", "flood_prob", "model"]]
-out["county_fips"] = out["county_fips"].astype(int)
-out["date"] = pd.to_datetime(out["date"]).dt.date
-out["flood_prob"] = out["flood_prob"].astype(float)
-PREDICTIONS.parent.mkdir(parents=True, exist_ok=True)
-out.to_parquet(PREDICTIONS, index=False)
-print(f"wrote {PREDICTIONS} ({len(out):,} rows)")
 
 spark.stop()
