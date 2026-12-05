@@ -15,8 +15,9 @@ data/FEMA_NFHL_CLEAN/*
 data/FEMA_NFHL_CLEAN/tables/s_fld_haz_ar.parquet
 data/FEMA_NFHL_CLEAN/tables/s_fld_haz_ln.parquet
 
-# Visualizer: local environment and generated layers (rebuild with the viz/ scripts)
+# Visualizer: local environment. The built layers in viz/data/ and viz/static/ are
+# committed so the app runs straight from a clone; only the FEMA tile download cache
+# (used to resume build_mosaic.py) stays local.
 .venv/
 __pycache__/
-viz/data/
-viz/static/
+viz/data/mosaic_cache/

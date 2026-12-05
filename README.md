@@ -127,38 +127,50 @@ python FEMA_NFHL_Cleaner.py
 
 An interactive map of the nine study counties, with:
 
-- **Counties colored by flood chance** for any date, from `viz/data/predictions.parquet`. A toggle switches to the actual training label.
+- **Counties colored by the random forest's predictions** for any date in its test period (Jan 1, 2021 to Dec 17, 2024). Three modes: the model's flood score, its flood/no-flood call, or the actual training label (which covers 2000 to 2024).
 - **FEMA flood zones for all nine counties.** When zoomed out, the map shows a saved image built from FEMA's map service. From zoom 14 it switches to FEMA's live service, which only draws flood zones that close in.
 - **The Harris 100 m `risk_class` grid** from `flood_grid.parquet`, as an optional layer.
 - **Click anywhere** to see the live FEMA zone at that point and, inside Harris, the grid cell's values. Below the map are a 120-day chart for the clicked county and a table of all counties on the chosen date.
 
-### Setup (once)
+### Run
+
+The map layers and predictions are committed, so after cloning you only need the Python packages:
 
 ```powershell
 py -3.12 -m venv .venv
 .venv\Scripts\python -m pip install -r viz\requirements.txt
-.venv\Scripts\python viz\prepare_layers.py     # counties GeoJSON + Harris grid image (~5 s)
-.venv\Scripts\python viz\make_placeholder.py   # placeholder predictions (~2 s)
-.venv\Scripts\python viz\build_mosaic.py       # ~200 requests to FEMA (~2 min; rerun resumes)
-```
-
-### Run
-
-```powershell
 .venv\Scripts\python -m streamlit run viz\app.py
 ```
 
 Run it from the repo root, so Streamlit picks up `.streamlit/config.toml`. That file turns on static file serving, which the FEMA images need.
 
-### Plugging in the model
+### Rebuilding the Layers (optional)
 
-The app reads only `viz/data/predictions.parquet`, with one row per county per day:
+The built files live in `viz/data/` and `viz/static/`. Rebuild one only when its input changes, then commit the result:
+
+| Script | Rebuild when | Writes |
+|---|---|---|
+| `viz\load_predictions.py` | `data/processed/rf_predictions.csv` changes (e.g. after retraining) | `viz/data/predictions.parquet` (~2 s) |
+| `viz\prepare_layers.py` | The county boundaries or `flood_grid.parquet` change | `viz/data/counties.geojson`, `viz/static/harris_risk_grid.png` (~5 s) |
+| `viz\build_mosaic.py` | You want FEMA's latest flood zones | `viz/static/fema_mosaic.png`, `viz/data/fema_legend.json` (~200 requests to FEMA, ~2 min; a rerun resumes) |
+
+Run each as `.venv\Scripts\python viz\<script>.py`.
+
+### Model Predictions
+
+`viz/load_predictions.py` converts `data/processed/rf_predictions.csv` (written by `scripts/train_random_forest.py`) into `viz/data/predictions.parquet`, which is the only predictions file the app reads. It has one row per county per day:
 
 | Column | Type | Description |
 |---|---|---|
 | county_fips | int | Five-digit FIPS, e.g. 48201 |
 | date | date | Observation date |
-| flood_prob | float | Predicted chance of a reported flood in the next 14 days (0–1) |
-| model | string | Optional; shown in the app as the prediction source |
+| flood_score | float | The model's score for a reported flood in the next 14 days (0–1) |
+| prediction | int | The model's call: 1 when `flood_score` is at or above `threshold` |
+| threshold | float | The cut-off the model used, tuned for F1 on the validation set (currently 0.61) |
+| model | string | Shown in the app as the prediction source |
 
-Have the model write that file and the app needs no other changes. The placeholder from `make_placeholder.py` is a 7-day-rainfall decile lookup fitted on every row, so its accuracy means nothing.
+The training script doesn't save its threshold, so the converter works it out from the predictions and checks that one cut-off explains every call.
+
+`flood_score` is the random forest's class-1 probability, but the model was trained with class weights, so scores run far above the real flood rate (median 0.26 against about 4% of days flooding). The app calls it a score, not a chance: use it to rank days, not as a probability.
+
+After retraining, rerun `load_predictions.py` and commit the new parquet. A different model can write the same parquet columns directly.

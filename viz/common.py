@@ -8,6 +8,7 @@ ROOT = VIZ.parent
 COUNTIES_GPKG = ROOT / "data" / "processed" / "houston_counties.gpkg"
 TRAINING_DATA = ROOT / "data" / "processed" / "training_data"
 FLOOD_GRID = ROOT / "data" / "FEMA_NFHL_CLEAN" / "flood_grid.parquet"
+RF_PREDICTIONS_CSV = ROOT / "data" / "processed" / "rf_predictions.csv"
 
 # Outputs (produced by the scripts in viz/, read by app.py)
 DATA = VIZ / "data"            # small files the app reads in Python
