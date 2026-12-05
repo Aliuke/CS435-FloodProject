@@ -19,5 +19,6 @@ data/FEMA_NFHL_CLEAN/tables/s_fld_haz_ln.parquet
 # committed so the app runs straight from a clone; only the FEMA tile download cache
 # (used to resume build_mosaic.py) stays local.
 .venv/
+.DS_store
 __pycache__/
 viz/data/mosaic_cache/
