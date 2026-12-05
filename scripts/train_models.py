@@ -51,20 +51,20 @@ spark.sparkContext.setLogLevel("ERROR")
 
 df = spark.read.parquet(str(TRAINING_DATA))
 
-train_df = val_df = test_df = None
-
-# ===== TODO: TRAIN/VAL/TEST SPLITS (teammate) =====
-# train_df = spark.read.parquet(str(ROOT / "data/processed/splits/train"))
-# val_df   = spark.read.parquet(str(ROOT / "data/processed/splits/val"))
-# test_df  = spark.read.parquet(str(ROOT / "data/processed/splits/test"))
-# Splits must be chronological with 14-day gaps at the boundaries.
-# ===================================================
-
-if train_df is None or val_df is None or test_df is None:
+# ===== TRAIN/VAL/TEST SPLITS (teammate, merged in PR #2) =====
+# Chronological with 14-day gaps at the boundaries: train 2000-2017, validation 2018-2020,
+# test 2021-2024.
+SPLITS = ROOT / "data" / "processed" / "splits"
+missing = [s for s in ("train", "validation", "test") if not (SPLITS / s).is_dir()]
+if missing:
     spark.stop()
-    sys.exit("ERROR: train/val/test splits are missing. Uncomment the TODO split block near "
-             "the top of scripts/train_models.py once the teammate's splits exist "
-             "(data/processed/splits/{train,val,test}).")
+    sys.exit(f"ERROR: train/val/test splits are missing: {', '.join(missing)} not found in "
+             f"{SPLITS}. Pull main to get the teammate's splits.")
+
+train_df = spark.read.parquet(str(SPLITS / "train"))
+val_df   = spark.read.parquet(str(SPLITS / "validation"))
+test_df  = spark.read.parquet(str(SPLITS / "test"))
+# ==============================================================
 
 # --------------------------------------------------------------------------------------
 # Features
